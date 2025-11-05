@@ -1,0 +1,489 @@
+---
+title: "CO₂ emissions — Interactive"
+output:
+  flexdashboard::flex_dashboard:
+    orientation: rows
+    vertical_layout: fill
+    theme: cosmo
+runtime: shiny
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+library(tidyverse)
+library(plotly)
+library(flexdashboard)
+library(scales)
+library(shiny)
+library(rsconnect)
+```
+
+```{r data}
+DATA_URL <- "https://raw.githubusercontent.com/owid/co2-data/master/owid-co2-data.csv"
+raw <- read_csv(DATA_URL, show_col_types = FALSE)
+
+cols <- c(
+  "country","iso_code","year","population","gdp",
+  "co2","co2_per_capita","co2_per_gdp",
+  "coal_co2","oil_co2","gas_co2","cement_co2","flaring_co2","other_industry_co2",
+  "trade_co2_share","cumulative_co2","share_global_co2"
+)
+idx  <- raw$year >= 2015 & nchar(raw$iso_code) == 3
+dat  <- raw[idx, cols]
+
+share_cols <- c("coal_co2","oil_co2","gas_co2","cement_co2",
+                "flaring_co2","other_industry_co2")
+for (nm in share_cols) {
+  new_nm <- paste0(sub("_co2$", "", nm), "_share_of_co2")
+  dat[[new_nm]] <- ifelse(dat$co2 > 0, dat[[nm]] / dat$co2, NA_real_)
+}
+
+years         <- sort(unique(dat$year))
+latest_year   <- max(years)
+countries_all <- sort(unique(dat$country))
+cap           <- "Source: Our World in Data (CC BY 4.0)"
+fmt           <- label_comma(accuracy = 1)
+
+global <- summarise(
+  group_by(dat, year),
+  co2        = sum(co2, na.rm = TRUE),
+  population = sum(population, na.rm = TRUE),
+  .groups    = "drop"
+)
+global$co2_per_capita <- global$co2 * 1000000 / global$population
+global <- global[order(global$year), ]
+
+```
+
+# Overview
+
+## Row {data-height="200"}
+
+### Filters {.no-title}
+
+```{r}
+inputPanel(
+  sliderInput("year", "Year", min = min(years), max = max(years),
+              value = latest_year, step = 1, sep = ""),
+  selectizeInput("countries", "Countries",
+                 choices = countries_all, selected = NULL, multiple = TRUE,
+                 options = list(placeholder = 'Pick countries or leave empty for global/top lists'))
+)
+```
+
+### Top caption {.no-title}
+
+```{r}
+renderValueBox({
+  yr <- req(input$year)
+  df <- filter(dat, year == yr, !is.na(co2))
+  df <- if (!is.null(input$countries) && length(input$countries) > 0) {
+    filter(df, country %in% input$countries)
+  } else slice_max(df, co2, n = 8)
+  df <- arrange(df, desc(co2))
+  if (nrow(df) == 0) return(NULL)
+
+  top1  <- df$country[1]; v1 <- df$co2[1]
+  name2 <- if (nrow(df) >= 2) df$country[2] else NA_character_
+  v2    <- if (nrow(df) >= 2) df$co2[2] else NA_real_
+  ratio <- if (!is.na(v2) && v2 > 0) paste0(" (~", number(v1 / v2, accuracy = 0.1), "× ", name2, ")") else ""
+
+  world_total <- sum(filter(dat, year == yr, !is.na(co2))$co2, na.rm = TRUE)
+  share_world <- sum(df$co2, na.rm = TRUE) / world_total
+  top3_share  <- if (nrow(df) >= 3) sum(df$co2[1:3]) / sum(df$co2) else NA_real_
+
+  valueBox(
+    value = NULL,
+    caption = tagList(
+      div(paste0("Largest annual CO\u2082 emitters — ", yr)),
+      div(paste0("No. 1: ", top1, " — ", fmt(v1), " MtCO\u2082", ratio)),
+      tags$small(paste0(
+        "Selected group = ", percent(share_world, accuracy = 0.1),
+        " of world total",
+        if (!is.na(top3_share))
+          paste0("; Top 3 in this chart = ", percent(top3_share, accuracy = 0.1), " of the chart")
+        else "",
+        "."
+      ))
+    ),
+    color = "primary"
+  )
+})
+```
+
+## Row {data-height="500"}
+
+### Global CO₂ {.no-title}
+
+```{r}
+renderValueBox({
+  yr  <- req(input$year)
+  val <- pull(filter(global, year == yr), co2)
+
+  valueBox(
+    value = tagList(
+      div(
+        paste0("The global CO₂ emissions in ", yr, " were"),
+        style = "font-weight:600; font-size:24px; margin-bottom:4px;"
+      ),
+      div(
+        paste0(fmt(val), " MtCO₂"),
+        style = "font-weight:bold; font-size:60px;"
+      ),
+    ),
+    caption = tagList(
+      tags$small("1 MtCO₂ = 1,000,000,000 kg CO₂"),
+      div("Ritchie, H., Rosado, P., & Roser, M. (2023). CO₂ and Greenhouse Gas Emissions. Our World in Data. https://ourworldindata.org/co2-and-greenhouse-gas-emissions", style = "margin-top:100px;"),
+      div(tags$span("Notes: ", style="font-weight:600;"), "Limited to 2015–2023; Countries (ISO3).")
+    ),
+    icon    = "fa-globe",
+    color   = "primary"
+  )
+})
+```
+
+### Top 8 countries have the most highest CO2 emissions {.no-title}
+
+```{r}
+renderPlotly({
+  yr <- req(input$year)
+  df <- filter(dat, year == yr, !is.na(co2))
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    df <- filter(df, country %in% input$countries)
+  }
+  top8 <- arrange(slice_max(df, co2, n = 8), desc(co2))
+
+  top8 <- mutate(top8, lbl = fmt(co2))
+  pad   <- 0.05 * max(top8$co2, na.rm = TRUE)
+
+  p <- ggplot(top8, aes(x = reorder(country, -co2), y = co2, fill = country,
+                        text = paste0(country, "<br>CO₂: ", lbl, " Mt"))) +
+    geom_col() +
+    geom_text(aes(label = lbl), nudge_y = pad, size = 3) +
+    scale_fill_brewer(palette = "Blues", guide = "none") +
+    scale_y_continuous(labels = fmt, expand = expansion(mult = c(0, 0.1))) +
+    labs(x = NULL, y = "MtCO₂", 
+         title = "Top 8 countries with highest CO₂ emissions",
+         caption = cap) +
+    theme_minimal() +
+    theme(axis.text.x = element_text(angle = 60, hjust = 1))
+
+  ggplotly(p, tooltip = "text")
+})
+```
+
+# Fuel & Intensity
+
+## Row {data-height="500"}
+
+### Fuel mix {.no-title}
+
+```{r}
+renderPlotly({
+  yr <- req(input$year)
+
+  base <- filter(dat, year == yr, !is.na(co2))
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    base <- filter(base, country %in% input$countries)
+  } else {
+    base <- slice_max(base, co2, n = 8)
+  }
+
+  fuel_share <- select(
+    base, country, year,
+    coal_share_of_co2, oil_share_of_co2, gas_share_of_co2,
+    cement_share_of_co2, flaring_share_of_co2, other_industry_share_of_co2
+  )
+  fuel_share <- pivot_longer(
+    fuel_share, -c(country, year),
+    names_to = "fuel", values_to = "share"
+  )
+  fuel_share <- mutate(
+    fuel_share,
+    fuel = recode(
+      fuel,
+      coal_share_of_co2 = "Coal",
+      oil_share_of_co2  = "Oil",
+      gas_share_of_co2  = "Gas",
+      cement_share_of_co2 = "Cement",
+      flaring_share_of_co2 = "Flaring",
+      other_industry_share_of_co2 = "Other industry"
+    )
+  )
+
+  p <- ggplot(
+    fuel_share,
+    aes(country, share, fill = fuel,
+        text = paste0(country, "<br>", fuel, ": ", percent(share, 0.1)))
+  ) +
+    geom_col(position = "fill") +
+    scale_y_continuous(labels = fmt) +
+    scale_fill_brewer(palette = "Blues") +
+    labs(
+      x = NULL, y = "Share of fossil CO₂", fill = NULL,
+      title = "Fuel mix of fossil CO₂ emissions by country",
+      caption = cap
+    ) +
+    coord_flip()
+
+  ggplotly(p, tooltip = "text")
+})
+```
+
+### Carbon intensity vs Per-capita {.no-title}
+
+```{r}
+renderPlotly({
+  yr <- req(input$year)
+
+  df <- filter(dat, year == yr, !is.na(co2), !is.na(co2_per_capita), !is.na(co2_per_gdp))
+  
+  df <- mutate(
+    df,
+    label = sprintf(
+    "%s<br>CO₂: %s Mt<br>Per capita: %.2f t/person<br>CO₂/GDP: %.2f kg per $1000",
+    country, scales::comma(co2), co2_per_capita, co2_per_gdp * 1000
+  ))
+  
+  validate(need(nrow(df) > 0, paste("No data for", yr, "— CO₂ per capita or CO₂ per GDP not available.")))
+  
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    df <- filter(df, country %in% input$countries)
+  }
+  
+  medx <- median(df$co2_per_capita, na.rm = TRUE)
+  medy <- median(df$co2_per_gdp,    na.rm = TRUE)
+
+  p <- ggplot(df, aes(x = co2_per_capita, y = co2_per_gdp, size = population/1000000, text = label)) +
+    geom_point(alpha = 0.5, color = "#072d44") +
+    scale_size(name = "Population (millions)", range = c(3, 15)) +
+    geom_vline(xintercept = medx, linetype = "dashed", linewidth = 0.4, color = "#4169E1") +
+    geom_hline(yintercept = medy, linetype = "dashed", linewidth = 0.4, color = "#4169E1") +
+    labs(x = "CO₂ per capita (t/person)", y = "CO₂ per GDP (kg per $1000)",
+         title = "Emissions index by country (CO₂/person and CO₂/GDP)", 
+         caption = cap)
+
+  ggplotly(p, tooltip = "text")
+})
+```
+
+## Row {data-height="200"}
+
+### Fuel mix caption {.no-title}
+
+```{r}
+renderValueBox({
+  yr <- req(input$year)
+  base <- filter(dat, year == yr)
+  df <- if (!is.null(input$countries) && length(input$countries) > 0) {
+    filter(base, country %in% input$countries)
+  } else slice_max(filter(base, !is.na(co2)), co2, n = 8)
+  if (nrow(df) == 0) return(NULL)
+
+  coal_share <- coalesce(df$coal_share_of_co2, -Inf)
+  gas_share  <- coalesce(df$gas_share_of_co2,  -Inf)
+  oil_share  <- coalesce(df$oil_share_of_co2,  -Inf)
+
+  coal_top <- df$country[which.max(coal_share)]
+  coal_val <- max(coal_share, na.rm = TRUE)
+  gas_top  <- df$country[which.max(gas_share)]
+  oil_top  <- df$country[which.max(oil_share)]
+
+  valueBox(
+    value = NULL,
+    caption = tagList(
+      div(paste0("Fossil CO\u2082 fuel mix — ", yr)),
+      div(paste0(
+        "Highest coal share: ", coal_top, " (", percent(coal_val, accuracy = 0.1), "); ",
+        "Gas-heavy: ", gas_top, "; ",
+        "Oil-heavy: ", oil_top
+      )),
+      tags$small("Shares are within-country shares of fossil CO\u2082."),
+      tags$small("Fuel mix is one driver of differences in CO\u2082/GDP.")
+    ),
+    color = "primary"
+  )
+})
+```
+
+### Efficiency scatter caption {.no-title}
+
+```{r}
+renderValueBox({
+  yr <- req(input$year)
+  df <- filter(dat, year == yr, !is.na(co2_per_capita), !is.na(co2_per_gdp))
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    df <- filter(df, country %in% input$countries)
+  }
+  if (nrow(df) < 3) return(NULL)
+
+  medx  <- median(df$co2_per_capita)
+  medy  <- median(df$co2_per_gdp)
+  sweet <- mean(df$co2_per_capita <= medx & df$co2_per_gdp <= medy)
+  best  <- slice_min(df, co2_per_gdp, n = 1)
+  worst <- slice_max(df, co2_per_gdp, n = 1)
+  best_val  <- as.numeric(best$co2_per_gdp[1])  * 1000
+  worst_val <- as.numeric(worst$co2_per_gdp[1]) * 1000
+
+  valueBox(
+    value = NULL,
+    caption = tagList(
+      div(paste0("Efficiency map — ", yr)),
+      div(paste0(
+        percent(sweet, accuracy = 0.1),
+        " of selected countries are in the lower-left quadrant ",
+        "(lower CO\u2082/person & lower CO\u2082/GDP)."
+      )),
+      tags$small(paste0(
+        "Lowest CO\u2082/GDP: ", best$country[1], " (",
+        number(best_val, accuracy = 0.1), " kg per $1,000). "
+      )),
+      tags$small(paste0(
+        "Highest CO\u2082/GDP: ", worst$country[1], " (",
+        number(worst_val, accuracy = 0.1), " kg per $1,000)."
+      )),
+      tags$small("Dashed lines = median.")
+    ),
+    color = "primary"
+  )
+})
+```
+
+# Trade & Responsibility
+
+## Row {data-height="550"}
+
+### Trade CO₂ share {.no-title}
+
+```{r}
+renderPlotly({
+  yr <- req(input$year)
+
+  df <- filter(dat, year == yr, !is.na(trade_co2_share))
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    df <- filter(df, country %in% input$countries)
+  } else {
+    df <- slice_max(df, abs(trade_co2_share), n = 10)
+  }
+  
+  df <- mutate(df, role = ifelse(trade_co2_share > 0, "Importer", "Exporter"))
+  
+  validate(need(nrow(df) > 0, paste("No data for", yr, "— trade CO₂ share is not available yet.")))
+
+  p <- ggplot(
+    df,
+    aes(
+      x = reorder(country, trade_co2_share),
+      y = trade_co2_share,
+      fill = role,
+      text = paste0(country,
+                    ifelse(trade_co2_share > 0, "(Importer)", "(Exporter)"),
+                    "<br>Share: ", round(trade_co2_share, 2), "%"))) +
+    geom_col() +
+    scale_fill_manual(values = c("Importer" = "#9ccddb", "Exporter" = "#064468"), guide = "none") +
+    scale_y_continuous(labels = fmt,
+                       breaks = pretty_breaks(n = 6),
+                       expand = expansion(mult = c(0, 0.1))) +
+    labs(x = NULL, y = "Trade CO₂ share",
+         title = "Trade-adjusted CO₂ share by country",
+         caption = cap) +
+    coord_flip()
+
+  ggplotly(p, tooltip = "text")
+})
+```
+
+### Cumulative CO₂ (top 10) {.no-title}
+
+```{r}
+renderPlotly({
+  yr <- req(input$year)
+
+  latest <- filter(dat, year == yr, !is.na(cumulative_co2))
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    latest <- filter(latest, country %in% input$countries)
+  } else {
+    latest <- slice_max(latest, cumulative_co2, n = 10)
+  }
+  
+  latest <- arrange(latest, cumulative_co2)
+  latest$country <- factor(latest$country, levels = latest$country)
+
+  p <- ggplot(latest, aes(
+    x = country,
+    y = cumulative_co2,
+    text = paste0(country, "<br>Cumulative CO2: ",
+                  fmt(cumulative_co2), " Mt")
+  )) +
+    geom_segment(aes(x = country, xend = country, y = 0, yend = cumulative_co2),
+                 color = "#d0d7e1") +
+    geom_point(size = 3, color = "#00C0FF") +
+    scale_y_continuous(labels = fmt, expand = expansion(mult = c(0, 0.1))) +
+    labs(x = NULL, y = "Cumulative fossil CO2 (Mt)", 
+         title = "Countries with the highest cumulative fossil CO₂",
+         caption = cap) +
+    coord_flip()
+
+  ggplotly(p, tooltip = "text")
+})
+```
+
+## Row {data-height="150"}
+
+### Trade CO2 caption {.no-title}
+
+```{r}
+renderValueBox({
+  yr <- req(input$year)
+  df <- filter(dat, year == yr, !is.na(trade_co2_share))
+  if (!is.null(input$countries) && length(input$countries) > 0) {
+    df <- filter(df, country %in% input$countries)
+  }
+  if (nrow(df) == 0) return(NULL)
+
+  imp <- slice_max(df, trade_co2_share, n = 1)
+  exp <- slice_min(df, trade_co2_share, n = 1)
+
+  valueBox(
+    value = NULL,
+    caption = tagList(
+      div(paste0("Trade-adjusted CO\u2082 — ", yr)),
+      div(paste0(
+        "Largest importer: ", imp$country[1], " (", percent(imp$trade_co2_share[1], accuracy = 0.1, scale = 1), "); ",
+        "Largest exporter: ", exp$country[1], " (", percent(exp$trade_co2_share[1], accuracy = 0.1, scale = 1), ")."
+      )),
+      tags$small("Positive = importer; Negative = exporter."),
+      tags$small("Share shown is % of fossil CO\u2082 attributable to trade.")
+    ),
+    color = "primary"
+  )
+})
+```
+
+### Cumulative fossil CO2 caption {.no-title}
+
+```{r}
+renderValueBox({
+  yr <- req(input$year)
+  df <- filter(dat, year == yr, !is.na(cumulative_co2))
+  df <- slice_max(df, cumulative_co2, n = 10)
+  if (nrow(df) == 0) return(NULL)
+
+  lead <- df$country[1]; v1 <- df$cumulative_co2[1]
+  world_cum <- sum(filter(dat, year == yr, !is.na(cumulative_co2))$cumulative_co2, na.rm = TRUE)
+  share10   <- sum(df$cumulative_co2, na.rm = TRUE) / world_cum
+
+  valueBox(
+    value = NULL,
+    caption = tagList(
+      div(paste0("Cumulative fossil CO\u2082 — Top 10 in ", yr)),
+      div(paste0("No. 1: ", lead, " (", fmt(v1), " MtCO\u2082)")),
+      tags$small(paste0(
+        "Top 10 combined = ", percent(share10, accuracy = 0.1),
+        " of the world total (cumulative to ", yr, ")."
+      ))
+    ),
+    color = "primary"
+  )
+})
+```
